@@ -241,6 +241,7 @@ class FaugusRun:
 
         set_env("PROTON_EAC_RUNTIME", EAC_DIR)
         set_env("PROTON_BATTLEYE_RUNTIME", BE_DIR)
+        set_env("PROTON_VOICE_FILES", VOICES_DIR)
 
         gpu = next((g for g in get_gpus() if g["slot"] == self.gpu), None)
         if gpu:
@@ -353,6 +354,7 @@ class FaugusRun:
         self.components_exists = (
             os.path.exists(EAC_DIR) and
             os.path.exists(BE_DIR) and
+            os.path.exists(os.path.join(VOICES_DIR, "en_US-libritts_r-medium.onnx")) and
             os.path.exists(UMU_RUN)
         )
 
@@ -651,7 +653,7 @@ class FaugusRun:
 
             component = next((c for c in (
                 "UMU-Launcher", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
-                "Proton-CachyOS", "DW-Proton", "Proton-Wineland",
+                "Proton-CachyOS", "DW-Proton", "Proton-Wineland", "Proton Voice Files",
             ) if c in clean_line), None)
             if component is None and ("steamrt3" in clean_line or "steamrt4" in clean_line or "SteamLinuxRuntime" in clean_line):
                 component = "Steam Runtime"
@@ -668,7 +670,7 @@ class FaugusRun:
                 if "Updating" in clean_line:
                     self.splash_label(_("Updating") + f" {component}...")
                 elif "Downloading" in clean_line or "Extracting" in clean_line:
-                    action = _("Updating") if self.proton_exists else _("Downloading")
+                    action = _("Updating") if self.proton_exists and component != "Proton Voice Files" else _("Downloading")
                     self.splash_label(f"{action} {component}...")
                 elif (
                     "is up to date" in clean_line
@@ -745,15 +747,16 @@ class FaugusRun:
     def _discord_target(self, index):
         game = discord_find_game(index)
         if game:
-            return game[0], {}
+            return game[0], {"name": game[1]}
         title = re.sub(r"[^a-z0-9]", "", self.title.lower())
         matches = []
-        for _, app_id, name, launcher in index.get(self.exe, []):
-            name = re.sub(r"[^a-z0-9]", "", name.lower())
+        for _, app_id, app_name, launcher in index.get(self.exe, []):
+            name = re.sub(r"[^a-z0-9]", "", app_name.lower())
             if title and not launcher and (name in title or title in name):
-                matches.append((name != title, app_id))
+                matches.append((name != title, app_id, app_name))
         if matches:
-            return min(matches)[1], {}
+            match = min(matches)
+            return match[1], {"name": match[2]}
         if any(gameid != self.gameid for gameid in load_json_file(RUNNING_GAMES, {})):
             return None
         activity = {"details": self.title, "status_display_type": 2}
