@@ -8,9 +8,10 @@ import subprocess
 import tempfile
 import urllib.parse
 import zlib
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-from faugus.path_manager import COMPATIBILITY_DIRS, COVERS_DIR, FAUGUS_LAUNCHER_STATE_DIR, GAMES_JSON, ICONS_DIR, PROTON_CACHYOS
+from faugus.path_manager import COMPATIBILITY_DIRS, COVERS_DIR, FAUGUS_LAUNCHER_STATE_DIR, GAMES_JSON, ICONS_DIR, LEGENDARY, LEGENDARY_CONFIG, PROTON_CACHYOS
 
 
 def github_api_headers(url):
@@ -22,6 +23,135 @@ def github_api_headers(url):
 
 def umu_game_id(gameid):
     return f"umu-faugus{zlib.crc32(gameid.encode()):08x}"
+
+
+_epic_installed_cache = [None, {}]
+
+
+def epic_installed_mtime():
+    try:
+        return os.stat(os.path.join(LEGENDARY_CONFIG, "installed.json")).st_mtime_ns
+    except OSError:
+        return None
+
+
+def epic_installed_game(app_name):
+    mtime = epic_installed_mtime()
+    if mtime != _epic_installed_cache[0]:
+        installed = load_json_file(os.path.join(LEGENDARY_CONFIG, "installed.json"), {}) if mtime else {}
+        _epic_installed_cache[:] = [mtime, installed if isinstance(installed, dict) else {}]
+    return _epic_installed_cache[1].get(app_name) if app_name else None
+
+
+def epic_error(output):
+    lines = (output or "").splitlines()
+    failures = [line.split("Failure:", 1)[1].strip() for line in lines if "Failure:" in line]
+    if failures:
+        return "\n".join(failures)
+    errors = [line.split("ERROR:", 1)[-1].split("CRITICAL:", 1)[-1].strip()
+              for line in lines if "ERROR:" in line or "CRITICAL:" in line]
+    return errors[-1] if errors else ""
+
+
+EPIC_PLAYTIME_URL = "https://library-service.live.use1a.on.epicgames.com/library/api/public/playtime/account/{}"
+EPIC_PLAYTIME_QUEUE = os.path.join(FAUGUS_LAUNCHER_STATE_DIR, "epic-playtime.json")
+
+
+def epic_session():
+    path = os.path.join(LEGENDARY_CONFIG, "user.json")
+    user = load_json_file(path, {})
+    if not isinstance(user, dict) or not user.get("access_token"):
+        return None
+    try:
+        expires = datetime.fromisoformat(user.get("expires_at", "").replace("Z", "+00:00"))
+    except ValueError:
+        expires = None
+    if expires is None or expires - datetime.now(timezone.utc) < timedelta(minutes=5):
+        try:
+            subprocess.run([LEGENDARY, "status", "--json"], capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        user = load_json_file(path, {})
+    return user if isinstance(user, dict) and user.get("access_token") else None
+
+
+def epic_machine_id():
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            raw = open(path).read().strip().lower()
+        except OSError:
+            continue
+        if re.fullmatch(r"[0-9a-f]{32}", raw):
+            return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
+    return "00000000-0000-4000-8000-0000656d6265"
+
+
+def queue_epic_session(app_name, start, end):
+    if end - start < 60:
+        return
+    account_id = load_json_file(os.path.join(LEGENDARY_CONFIG, "user.json"), {}).get("account_id")
+    if not account_id:
+        return
+    queue = load_json_file(EPIC_PLAYTIME_QUEUE, [])
+    queue.append({"account_id": account_id, "app_name": app_name, "start": int(start), "end": int(end)})
+    save_json_file(queue, EPIC_PLAYTIME_QUEUE)
+
+
+def sync_epic_playtime():
+    import requests
+
+    user = epic_session()
+    if not user:
+        return False
+    account_id = user["account_id"]
+    url = EPIC_PLAYTIME_URL.format(account_id)
+    headers = {"Authorization": f"bearer {user['access_token']}"}
+
+    queue = load_json_file(EPIC_PLAYTIME_QUEUE, [])
+    keep = []
+    for session in queue:
+        if keep or session.get("account_id") != account_id:
+            keep.append(session)
+            continue
+        body = {
+            "machineId": epic_machine_id(),
+            "artifactId": session["app_name"],
+            "startTime": datetime.fromtimestamp(session["start"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "endTime": datetime.fromtimestamp(session["end"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        }
+        try:
+            status = requests.put(url, json=body, headers=headers, timeout=15).status_code
+        except requests.RequestException:
+            status = None
+        if status is None or status >= 500 or status in (401, 429):
+            keep.append(session)
+    if keep != queue:
+        save_json_file(keep, EPIC_PLAYTIME_QUEUE)
+
+    try:
+        response = requests.get(f"{url}/all", headers=headers, timeout=15)
+        response.raise_for_status()
+        totals = {item["artifactId"]: int(item.get("totalTime", 0)) for item in response.json() if item.get("artifactId")}
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        return False
+
+    pending = {}
+    for session in keep:
+        if session.get("account_id") == account_id:
+            pending[session["app_name"]] = pending.get(session["app_name"], 0) + session["end"] - session["start"]
+
+    games = load_json_file(GAMES_JSON, [])
+    changed = False
+    for game in games:
+        app_name = game.get("epic_app")
+        if app_name in totals:
+            playtime = max(int(game.get("playtime") or 0), totals[app_name] + pending.get(app_name, 0))
+            if playtime != game.get("playtime"):
+                game["playtime"] = playtime
+                changed = True
+    if changed:
+        save_json_file(games, GAMES_JSON)
+    return changed
 
 
 def game_wm_class(game):
@@ -44,18 +174,33 @@ def kill_by_faugusid(gameid):
 
     marker = f"FAUGUSID={gameid}".encode()
     own_pid = os.getpid()
+    own_sid = os.getsid(0)
+    processes = {}
+    sessions = set()
 
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit() or int(entry.name) == own_pid:
             continue
+        pid = int(entry.name)
         try:
-            with open(f"/proc/{entry.name}/environ", "rb") as f:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                processes[pid] = int(f.read().rsplit(b")", 1)[1].split()[3])
+            with open(f"/proc/{pid}/environ", "rb") as f:
                 environ = f.read()
-        except OSError:
+        except (OSError, ValueError, IndexError):
             continue
         if marker in environ.split(b"\0"):
+            sessions.add(processes[pid])
             try:
-                os.kill(int(entry.name), signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    sessions.discard(own_sid)
+    for pid, sid in processes.items():
+        if sid in sessions:
+            try:
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
 
@@ -329,3 +474,7 @@ def version_key(v):
     cleaned = re.sub(r'^[^\d]+', '', v)
     parts = re.split(r'(\d+)', cleaned)
     return [int(p) if p.isdigit() else p for p in parts]
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if sync_epic_playtime() else 1)
