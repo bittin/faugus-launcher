@@ -576,6 +576,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             monitor = Gio.File.new_for_path(path).monitor_file(Gio.FileMonitorFlags.NONE, None)
             monitor.connect("changed", lambda *_args: self.check_running())
             self.file_monitors.append(monitor)
+        for library in steam_libraries():
+            monitor = Gio.File.new_for_path(str(library / "steamapps")).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            monitor.connect("changed", lambda *_args: self.check_running())
+            self.file_monitors.append(monitor)
         GLib.timeout_add(1000, self.check_running)
 
         if any((game.epic_app or game.gog_app or game.steam_app) and game.cloud_saves for game in self.games):
@@ -6754,14 +6758,8 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             if status == 0 and STORES[store_id]["account"]():
                 self.on_button_play_clicked(None, game, with_logs)
 
-        def open_login(confirmed):
-            if not confirmed:
-                self._store_login_open = False
-                return
-            tray_only_spawn(["faugus.launcher", STORES[store_id]["login"]], on_exit=on_exit)
-
         self._store_login_open = True
-        confirm_store_login(self, store_id, open_login)
+        tray_only_spawn(["faugus.launcher", STORES[store_id]["login"]], on_exit=on_exit)
 
     def stop_running_game(self, gameid):
         request_game_stop(gameid)
@@ -9250,6 +9248,7 @@ class EpicLoginDialog(Gtk.Dialog):
     login_url = EPIC_LOGIN_URL
     user_agent = EPIC_USER_AGENT
     code_parameter = "code"
+    hidden = False
 
     def __init__(self, title=None):
         super().__init__(title=title or _("Sign in to Epic Games"))
@@ -9272,7 +9271,7 @@ class EpicLoginDialog(Gtk.Dialog):
 
         gi.require_version("WebKit", "6.0")
         from gi.repository import WebKit
-        self.webview = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral())
+        self.webview = WebKit.WebView(network_session=self.network_session())
         self.webview.set_size_request(480, 640)
         self.webview.set_vexpand(True)
         if self.user_agent:
@@ -9286,7 +9285,8 @@ class EpicLoginDialog(Gtk.Dialog):
         content_area.append(self.label_status)
         content_area.append(self.webview)
         self.maximize()
-        self.present()
+        if not self.hidden:
+            self.present()
         style_webview_scrollbars(self.webview)
 
     def show_status(self, text):
@@ -9320,6 +9320,10 @@ class EpicLoginDialog(Gtk.Dialog):
         if code and not self.signing_in:
             self.sign_in(webview, code[0])
         return True
+
+    def network_session(self):
+        from gi.repository import WebKit
+        return WebKit.NetworkSession.new_ephemeral()
 
     def is_redirect(self, url):
         return url.hostname == "localhost"
@@ -9388,18 +9392,41 @@ class BnetLoginDialog(EpicLoginDialog):
     code_parameter = "ST"
 
     def __init__(self):
+        page = next((arg for arg in sys.argv if arg.startswith("https://")), "")
+        if self.is_battle_net(urllib.parse.urlsplit(page)):
+            self.login_url = page
+            self.hidden = True
         super().__init__(title=_("Sign in to Battle.net"))
+        if self.hidden:
+            GLib.timeout_add_seconds(10, self.reveal)
+
+    def reveal(self):
+        if not self.closed_event.is_set() and not self.signing_in:
+            self.present()
+        return False
+
+    def network_session(self):
+        from gi.repository import WebKit
+        os.makedirs(BNET_WEB, mode=0o700, exist_ok=True)
+        session = WebKit.NetworkSession.new(BNET_WEB, os.path.join(BNET_WEB, "cache"))
+        session.get_cookie_manager().set_persistent_storage(os.path.join(BNET_WEB, "cookies.sqlite"),
+                                                            WebKit.CookiePersistentStorage.SQLITE)
+        return session
+
+    def is_battle_net(self, url):
+        host = url.hostname or ""
+        return url.scheme == "https" and (host == "battle.net" or host.endswith(".battle.net"))
 
     def is_redirect(self, url):
-        host = url.hostname or ""
-        battle_net = url.scheme == "https" and (host == "battle.net" or host.endswith(".battle.net"))
-        loopback = url.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
-        return (battle_net or loopback) and "ST" in urllib.parse.parse_qs(url.query)
+        loopback = url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")
+        return (self.is_battle_net(url) or loopback) and "ST" in urllib.parse.parse_qs(url.query)
 
     def login(self, code):
         return login_bnet_account(code)
 
     def on_login_finished(self, error):
+        if error:
+            self.present()
         if error.startswith("CHECKPOINT "):
             self.signing_in = False
             self.webview.set_visible(True)
