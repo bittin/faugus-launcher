@@ -1,6 +1,7 @@
 import sys
 import subprocess
 import argparse
+import fcntl
 import re
 import time
 import shlex
@@ -10,6 +11,7 @@ import socket
 import struct
 import json
 import uuid
+import zlib
 from datetime import datetime
 
 warnings.filterwarnings('ignore', category=DeprecationWarning)
@@ -226,7 +228,9 @@ class FaugusRun:
         self.store_repair = False
         self.store_update = False
         self.components = []
-        self.exit_code = 0
+        self.update_fd = None
+        self.update_state = {"active": True, "status": _("Updating"), "detail": "", "fraction": None}
+        self.update_saved = 0
         self.gog_saves = []
         self.epic_save = ""
 
@@ -245,7 +249,9 @@ class FaugusRun:
         self.loop.run()
 
         self.process_thread.join()
-        sys.exit(self.exit_code)
+        if self.store_update:
+            self.finish_update_turn()
+        sys.exit(0)
 
     def start_process(self):
         if self.show_donate and not self.store_update:
@@ -283,8 +289,6 @@ class FaugusRun:
             os.environ.get("FAUGUS_DISABLE_UPDATES") or update_launch == "0" or (not update_launch and not self.automatic_updates))
 
         if self.store_update:
-            self.exit_code = 1
-            Thread(target=self.watch_update_stop, daemon=True).start()
             self.load_env_from_file()
             self.execute_final_command()
             return
@@ -472,6 +476,8 @@ class FaugusRun:
                 self.process = process
                 GLib.child_watch_add(GLib.PRIORITY_DEFAULT, process.pid, self.on_process_exit)
                 Thread(target=self._watch_game_process, daemon=True).start()
+                if self.start_time == sys.maxsize:
+                    Thread(target=self._watch_game_start, daemon=True).start()
                 self.progress_save_source = GLib.timeout_add_seconds(30, self._save_progress_tick)
                 if self.gameid:
                     self._mark_running(True)
@@ -559,7 +565,7 @@ class FaugusRun:
                 print(f"Error running pre-launch command: {e}")
 
         game_cmd = shlex.split(self.message)
-        self.start_time = time.time()
+        self.start_time = sys.maxsize if self.steam_app or UMU_RUN in game_cmd else time.time()
 
         self.cfg_playtime_baseline = self.playtime
         self.game_playtime_baseline = 0
@@ -649,9 +655,14 @@ class FaugusRun:
 
     def finish_store_update(self, failed, error):
         if failed:
-            self.show_message(_("Failed to update %s") % self.title, error)
+            print(f"Failed to update {self.title}: {error}", file=sys.stderr)
+            if not self.update_quiet:
+                subprocess.Popen([sys.executable, "-m", "faugus.runner", "--dialog", _("Failed to update %s") % self.title,
+                                  "--dialog-detail", error], env=child_env(), start_new_session=True)
         else:
-            self.exit_code = 0
+            save_available_updates({self.gameid: False})
+            if os.fstat(self.update_fd).st_nlink:
+                os.remove(os.path.join(UPDATES_DIR, self.gameid))
         return False
 
     def insert_game_command(self, exe, arguments, wrapper=None):
@@ -997,7 +1008,6 @@ class FaugusRun:
         installed = gog_installed_game(self.gog_app)
         if installed and not self.installed_in_library(installed, library):
             installed = set_gog_installed(self.gog_app)
-        imported = False
         folder = ""
         if not installed:
             result = subprocess.run(gogdl + ["info", self.gog_app, "--platform", "windows"],
@@ -1008,8 +1018,9 @@ class FaugusRun:
                 self.show_message(_("Failed to install %s") % self.title, epic_error(result.stderr))
                 return False
             installed = self.import_gog_game(library, folder)
-            imported = installed is not None
 
+        missing_manifest = bool(installed) and not self.gog_manifest()
+        restored = missing_manifest and self.restore_gog_manifest(gogdl, installed["install_path"])
         command = None
         if not installed:
             os.makedirs(library, exist_ok=True)
@@ -1017,11 +1028,11 @@ class FaugusRun:
             if self.dlcs:
                 command.append("--with-dlcs")
             self.show_store_status(_("Installing"))
-        elif self.store_repair or imported:
+        elif self.store_repair or restored:
             command = gogdl + ["repair", self.gog_app, "--platform", "windows", "--path", installed["install_path"],
                                "--support", os.path.join(installed["install_path"], "gog-support")]
             self.show_store_status(_("Verifying"), stoppable=True)
-        elif not self.skip_update:
+        elif self.store_update or not (self.skip_update or missing_manifest):
             command = gogdl + ["update", self.gog_app, "--platform", "windows", "--path", installed["install_path"]]
             installed_dlcs = [dlc["id"] for dlc in self.gog_manifest().get("HGLdlcs") or []]
             if self.dlcs:
@@ -1031,7 +1042,10 @@ class FaugusRun:
 
         if command:
             process, error = self.run_store_command(start_and_watch, command)
-            if self.store_stopped or self.clear_stop_request():
+            stopped = self.store_stopped or self.clear_stop_request()
+            if restored and (stopped or process.returncode != 0):
+                os.remove(self.gog_manifest_path())
+            if stopped:
                 return False
             if not installed:
                 path = os.path.join(library, folder)
@@ -1069,8 +1083,33 @@ class FaugusRun:
             self.sync_gog_saves("--skip-upload")
         return self.insert_game_command(exe, arguments)
 
+    def gog_manifest_path(self):
+        return os.path.join(GOG_CONFIG, "heroic_gogdl", "manifests", self.gog_app)
+
     def gog_manifest(self):
-        return load_json_file(os.path.join(GOG_CONFIG, "heroic_gogdl", "manifests", self.gog_app), {})
+        return load_json_file(self.gog_manifest_path(), {})
+
+    def restore_gog_manifest(self, gogdl, path):
+        try:
+            import requests
+            result = subprocess.run(gogdl + ["import", path], capture_output=True, text=True, env=child_env())
+            info = json.loads(result.stdout)
+            builds = requests.get(GOG_BUILDS_URL.format(self.gog_app), timeout=15).json()["items"]
+            build = next((item for item in builds if item["build_id"] == info["buildId"]), None) \
+                or next(item for item in builds if not item.get("branch"))
+            response = requests.get(build["link"], timeout=30)
+            response.raise_for_status()
+            data = response.content
+            manifest = json.loads(zlib.decompress(data) if build["generation"] == 2 else data)
+        except Exception as e:
+            print(f"Failed to restore the GOG manifest of {self.title}: {e}", file=sys.stderr)
+            return False
+        manifest["HGLPlatform"] = "windows"
+        manifest["HGLInstallLanguage"] = info["installedLanguage"]
+        manifest["HGLdlcs"] = [{"id": dlc} for dlc in info["dlcs"]]
+        os.makedirs(os.path.dirname(self.gog_manifest_path()), exist_ok=True)
+        save_json_file(manifest, self.gog_manifest_path())
+        return True
 
     def setup_gog_prefix(self, start_and_watch, gogdl, path):
         prefix = os.environ.get("WINEPREFIX")
@@ -1309,9 +1348,49 @@ class FaugusRun:
             except ProcessLookupError:
                 pass
 
+    def start_update_turn(self):
+        self.update_queue = os.dup(0)
+        with open(os.devnull) as devnull:
+            os.dup2(devnull.fileno(), 0)
+        self.update_env = dict(os.environ)
+        path = os.path.join(UPDATES_DIR, self.gameid)
+        self.update_quiet = load_json_file(path, {}).get("quiet", False)
+        try:
+            self.update_fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            self.finish_update_turn()
+            sys.exit(0)
+        self.save_update_state()
+        Thread(target=self.watch_update_stop, daemon=True).start()
+
+    def finish_update_turn(self):
+        if self.update_fd is not None and os.fstat(self.update_fd).st_nlink:
+            self.update_state["failed"] = True
+            self.save_update_state()
+        run_update_queue(self.update_queue, lambda gameid: (runner_command(gameid)[0], self.update_env))
+
+    def save_update_state(self):
+        data = json.dumps(self.update_state).encode()
+        os.pwrite(self.update_fd, data, 0)
+        os.ftruncate(self.update_fd, len(data))
+        self.update_saved = time.monotonic()
+
+    def set_update_state(self, command):
+        name, _sep, value = command.partition(" ")
+        previous = self.update_state["status"]
+        if name == "LABEL":
+            self.update_state["status"] = value.split("\\n")[0]
+        elif name == "DETAIL":
+            self.update_state["detail"] = value.replace("\\n", "\n")
+        elif name in ("FRACTION", "PULSE"):
+            self.update_state["fraction"] = float(value) if name == "FRACTION" else None
+        if self.update_state["status"] != previous or (
+                name in ("FRACTION", "PULSE") and time.monotonic() - self.update_saved >= 1):
+            self.save_update_state()
+
     def watch_update_stop(self):
-        while os.read(0, 1024):
-            pass
+        while os.fstat(self.update_fd).st_nlink:
+            time.sleep(0.5)
         self.store_stopped = True
         while True:
             self.stop_store_process()
@@ -1334,10 +1413,7 @@ class FaugusRun:
 
     def splash_send(self, command):
         if self.store_update:
-            try:
-                print("UPDATE " + command, flush=True)
-            except OSError:
-                pass
+            self.set_update_state(command)
             return
         self.pipe_send(self.splash_process, command)
 
@@ -1545,6 +1621,24 @@ class FaugusRun:
                 GLib.idle_add(self.close_splash_window)
                 return
             time.sleep(0.5)
+
+    def _watch_game_start(self):
+        import psutil
+
+        launch_time = time.time()
+        record = Path(aurelia_config_dir()) / "running" / f"{self.steam_app}.json"
+        while self.start_time == sys.maxsize:
+            time.sleep(0.5)
+            try:
+                if self.steam_app:
+                    started = record.stat().st_mtime >= launch_time
+                else:
+                    children = psutil.Process(self.process.pid).children(recursive=True)
+                    started = any(os.getsid(child.pid) == child.pid for child in children)
+            except (OSError, psutil.Error):
+                continue
+            if started:
+                self.start_time = time.time()
 
     def write_winetricks_log(self, clean_line):
         if clean_line and not any(keyword in clean_line for keyword in ("zenity", "Gtk-WARNING", "Gtk-Message", "pixbuf")):
@@ -1935,7 +2029,7 @@ def is_apple_silicon():
 def run_window(name, *args):
     from faugus import utils
     utils.suppress_adwaita_theme_warning()
-    getattr(utils, name)(*args).run()
+    return getattr(utils, name)(*args).run()
 
 
 def main():
@@ -1963,6 +2057,7 @@ def main():
     parser.add_argument("--dialog")
     parser.add_argument("--dialog-detail", default="")
     parser.add_argument("--save-conflict")
+    parser.add_argument("--confirm-quit", action="store_true")
 
     args = parser.parse_args()
 
@@ -1974,15 +2069,30 @@ def main():
         run_window("FaugusMessage", args.dialog, args.dialog_detail)
     elif args.save_conflict:
         run_window("FaugusSaveConflict", args.save_conflict)
+    elif args.confirm_quit:
+        if running_game_updates() and not run_window("FaugusConfirmQuit"):
+            from faugus.tray_only import QUIT_DECLINED
+            sys.exit(QUIT_DECLINED)
+        for gameid in running_game_updates():
+            stop_game_update(gameid)
     elif args.game:
         game = load_game_from_json(args.game)
         if not game:
+            if args.update:
+                stop_game_update(args.game)
+                run_update_queue(sys.stdin)
+            return
+
+        if not args.update and read_game_update(args.game) is not None:
+            run_window("FaugusMessage", _("%s is updating") % game.get("title", ""), "")
             return
 
         launch_options = build_launch_command(game)
         runner = FaugusRun(launch_options, None, game.get("pre_launch", ""), game.get("post_launch", ""), args.game, with_logs=args.logs, title=game.get("title", ""), exe=game.get("path", ""))
         runner.store_repair = args.repair
         runner.store_update = args.update
+        if args.update:
+            runner.start_update_turn()
         runner.run()
     else:
         FaugusRun(args.message, args.command, args.pre_launch, args.post_launch, with_logs=args.logs, title=args.title, exe=args.exe).run()
